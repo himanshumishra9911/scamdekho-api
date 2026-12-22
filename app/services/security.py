@@ -41,7 +41,7 @@ def _allowed_origins() -> Set[str]:
     configured = os.getenv("ALLOWED_PUBLIC_ORIGINS")
     if not configured:
         return DEFAULT_ALLOWED_ORIGINS
-    return {origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()}
+    return DEFAULT_ALLOWED_ORIGINS | {origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()}
 
 
 def _request_origin(request: Request) -> Optional[str]:
