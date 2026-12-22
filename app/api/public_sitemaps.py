@@ -10,7 +10,7 @@ from app.services.public_pages_service import PublicPageStorageUnavailable, page
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-SITE = "https://scamdekho.in"
+SITE = "https://scamdekho.com"
 SITEMAP_PAGE_SIZE = 50000
 SITEMAP_HEADERS = {
     "Cache-Control": (

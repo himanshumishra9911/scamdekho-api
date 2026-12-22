@@ -35,7 +35,7 @@ from app.utils.scoring import display_verdict
 
 router = APIRouter()
 
-SITE = "https://scamdekho.in"
+SITE = "https://scamdekho.com"
 # The scan API is on its own host — scamdekho.in does not proxy /api/v1.
 API_BASE = "https://api.scamdekho.in"
 SITEMAP_PAGE_SIZE = 5000
@@ -345,7 +345,7 @@ document.addEventListener("click",function(e){
   if(f){ f.addEventListener("submit",function(e){
     var input=f.querySelector("input[name=q]");
     var d=sdNormalizeDomain(input?input.value:"");
-    if(d){ e.preventDefault(); window.location.href="https://scamdekho.in/check/"+encodeURIComponent(d); }
+    if(d){ e.preventDefault(); window.location.href="https://scamdekho.com/check/"+encodeURIComponent(d); }
   }); }
 })();
 </script>"""
@@ -1027,7 +1027,7 @@ async def public_check_page(domain: str):
     d = normalize_domain(domain)
     if not d:
         return HTMLResponse(
-            "<h1>Invalid domain</h1><p><a href='https://scamdekho.in/url-checker'>Check a website →</a></p>",
+            "<h1>Invalid domain</h1><p><a href='https://scamdekho.com/url-checker'>Check a website →</a></p>",
             status_code=404,
         )
 

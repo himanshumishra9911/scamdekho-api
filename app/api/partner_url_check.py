@@ -18,7 +18,7 @@ from app.services.url_checker import analyze_url_full
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-SITE = "https://scamdekho.in"
+SITE = "https://scamdekho.com"
 
 PARTNER_VERDICT_MAP = {
     "VERY LIKELY SAFE": "very_likely_safe",
