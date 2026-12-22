@@ -325,6 +325,41 @@ def calculate_page_quality(result: dict) -> dict:
     return {"indexable": indexable, "quality_score": points, "reasons": reasons}
 
 
+# A page that passes the data-quality gate still needs a reason to exist in
+# Google's index. GSC data (Dec 2026) showed ~2,858 sitemap check pages with
+# no measurable search demand — mostly single scans with a generic "safe"
+# verdict. Those stay live for direct visitors but noindex, so crawl budget
+# goes to proven earners and genuinely risky domains people search for.
+RISKY_TRUST_SCORE = 70
+MIN_SCANS_WITHOUT_DEMAND = 3
+
+
+def decide_indexable(domain: str, result: dict, scan_count: int = 1) -> tuple[bool, list[str]]:
+    """Final index decision for a /check/ page.
+
+    Order: domain veto → proven search demand → data quality → demand
+    signal (risky verdict or repeated scans). A single safe scan with no
+    search demand is not indexable.
+    """
+    if not should_index_public_domain(domain):
+        return False, ["domain_vetoed"]
+    if has_search_demand(domain):
+        return True, ["search_demand"]
+    quality = calculate_page_quality(result)
+    if not quality["indexable"]:
+        return False, quality["reasons"]
+    score = result.get("trust_score")
+    try:
+        score = int(score) if score is not None else None
+    except (TypeError, ValueError):
+        score = None
+    if score is not None and score < RISKY_TRUST_SCORE:
+        return True, ["risky_verdict"]
+    if scan_count >= MIN_SCANS_WITHOUT_DEMAND:
+        return True, ["repeat_scans"]
+    return False, ["single_safe_scan"]
+
+
 async def save_public_scan(url: str, result: dict) -> None:
     """
     Har successful URL scan ke baad call hota hai (cache_service se hook).
@@ -336,14 +371,20 @@ async def save_public_scan(url: str, result: dict) -> None:
             return
 
         quality = calculate_page_quality(result)
-        # famous brand / shortener / transient host → page rahe par index na ho.
-        # Quality decides again (it was bypassed between 2026-08-29 and this
-        # change, which put the whole ~8,000-page corpus into the index two
-        # weeks before the September 2026 core update). A domain that already
-        # earns organic clicks overrides the gate — see has_search_demand.
-        indexable = should_index_public_domain(domain) and (
-            quality["indexable"] or has_search_demand(domain)
+        # Existing scan count decides the repeat-scan signal; this scan is
+        # about to increment it, so count it in.
+        existing_doc = await pages_collection.find_one(
+            {"_id": domain}, {"scan_count": 1}
         )
+        scan_count = int((existing_doc or {}).get("scan_count") or 0) + 1
+        # famous brand / shortener / transient host → page rahe par index na ho.
+        # Quality + demand decide again (the gate was bypassed between
+        # 2026-08-29 and the October prune, which put the whole ~8,000-page
+        # corpus into the index two weeks before the September 2026 core
+        # update). A domain that already earns organic clicks overrides the
+        # gate — see has_search_demand. Single safe scans stay noindex.
+        indexable, index_reasons = decide_indexable(domain, result, scan_count)
+        quality = {**quality, "reasons": quality["reasons"] + index_reasons}
 
         # Result se heavy/private cheezein hatao
         clean_result = {
