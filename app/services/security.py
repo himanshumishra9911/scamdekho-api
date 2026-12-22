@@ -8,6 +8,8 @@ from fastapi import Header, HTTPException, Request
 DEFAULT_ALLOWED_ORIGINS = {
     "https://scamdekho.in",
     "https://www.scamdekho.in",
+    "https://scamdekho.com",
+    "https://www.scamdekho.com",
     "https://scamdekho-api.onrender.com",
     "http://localhost:5500",
     "http://127.0.0.1:5500",
