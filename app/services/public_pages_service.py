@@ -437,7 +437,14 @@ async def get_public_page(domain: str) -> dict | None:
     if not d:
         return None
     try:
-        return await pages_collection.find_one({"_id": d})
+        doc = await pages_collection.find_one({"_id": d})
+        if doc is None:
+            # Older documents were written with a different _id shape; the
+            # sitemap reads the domain field, so fall back to it. Without
+            # this, proven pages (e.g. manthread.com) served the noindex
+            # scanning shell to Google despite being in the sitemap.
+            doc = await pages_collection.find_one({"domain": d})
+        return doc
     except Exception as exc:
         logger.warning("Public report lookup unavailable for %s (%s)", d, type(exc).__name__)
         raise PublicPageStorageUnavailable(d) from exc
