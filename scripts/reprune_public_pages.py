@@ -38,11 +38,9 @@ load_dotenv(ROOT_DIR / ".env")
 
 from app.core.database import client  # noqa: E402
 from app.services.public_pages_service import (  # noqa: E402
-    calculate_page_quality,
-    has_search_demand,
+    decide_indexable,
     load_search_demand_domains,
     pages_collection,
-    should_index_public_domain,
 )
 
 BATCH_SIZE = 500
@@ -77,13 +75,7 @@ def decide(doc: dict) -> tuple[bool, list[str]]:
     domain = doc.get("domain") or doc.get("_id") or ""
     result = doc.get("result") or {}
 
-    if not should_index_public_domain(domain):
-        return False, ["domain_vetoed"]
-    if has_search_demand(domain):
-        return True, ["search_demand"]
-
-    quality = calculate_page_quality(result)
-    return quality["indexable"], quality["reasons"]
+    return decide_indexable(domain, result, int(doc.get("scan_count") or 1))
 
 
 async def main() -> int:
