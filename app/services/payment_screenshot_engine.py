@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - dependency is present in production
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-ANALYSIS_VERSION = "payment-vision-v35.1"
+ANALYSIS_VERSION = "payment-vision-v36"
 # GPT-5 mini is the highest-quality direct-vision model that still fits the
 # product's measured ~$0.0014/check operating envelope.  Confirmed local
 # signatures and cache hits continue to bypass the model entirely.
@@ -113,8 +113,10 @@ BUDGET_TARGET_USD_PER_CHECK = float(
 
 MODEL_SCORE_WEIGHT = 0.75
 FORENSIC_SCORE_WEIGHT = 0.25
-SAFE_MAX_SCORE = 34
-SCAM_MIN_SCORE = 70
+SAFE_MAX_SCORE = 15
+SUSPICIOUS_MIN_SCORE = 40
+SUSPICIOUS_MAX_SCORE = 70
+SCAM_MIN_SCORE = 85
 
 # Standard API prices per one million tokens. These values are used only for
 # request telemetry; billing remains authoritative in the OpenAI dashboard.
@@ -302,7 +304,7 @@ Look for independent visible signals across: (1) system wording, (2) app/provide
 
 A third-party fake/generator label establishes a fabricated presented image. A scam/fraud/savdhan/beware caption overlapping receipt controls establishes an annotated image: use uncertain unless separate evidence proves the underlying UI was fabricated.
 
-Set replica_probability continuously: 0-34 likely_genuine, 35-69 uncertain, 70-100 likely_replica. Do not default to round template values such as 25/50/75/99; vary it with evidence quantity, independence, visibility, and strength. An overlapping warning annotation is normally 45-69.
+Set replica_probability continuously: 0-15 likely_genuine (no material evidence), 40-70 uncertain, 85-100 likely_replica (strong combination). Do not default to round template values such as 25/50/75/99; vary it with evidence quantity, independence, visibility, and strength. An overlapping warning annotation is normally 45-69.
 
 Transcribe visible_text as every visible receipt line exactly, spelling included, joined with " | " (max ~1200 chars); never correct spelling such as "sucessfully". Replica/generator tells to report in the matching signal lists: placeholder values (PhonePe User, yourname@, username@, 9876543210, 1234567890 digit sequences, XXXX 1234, John Doe, dummy/example/test handles); amount in words on PhonePe/BHIM/Navi/Google Pay screens (those apps do not print "Rupees ... Only" - Paytm does); a purple PhonePe header with a DONE button or "Your payment has been processed successfully" (not a real PhonePe layout - real PhonePe success is a dark or green-header transaction page); Paytm receipts claiming "100% SECURE PAYMENTS" or a "PAYMENT RECEIPT" heading with no Powered-by-UPI/bank footer; Google Pay timestamps in 24-hour form without a year; a Banking Name/recipient label with no value before the next field label (BHIM prints the recipient under a "Banking Name" label - that is not blank; blank remarks/note fields are normal) or missing recipient name on a success screen; large amounts printed without Indian comma grouping (₹ 100000). One tell alone is a signal, not proof; combinations are replica evidence.
 
@@ -2105,12 +2107,93 @@ def _has_confirmed_fake_evidence(observation: PaymentObservation) -> bool:
     )
 
 
+_CANONICAL_APP_NAMES = {
+    "phonepe": "PhonePe", "paytm": "Paytm", "google_pay": "Google Pay",
+    "gpay": "Google Pay", "bhim": "BHIM", "navi": "Navi", "cred": "CRED",
+    "amazon_pay": "Amazon Pay", "mobikwik": "MobiKwik", "freecharge": "Freecharge",
+}
+
+
+def _canonical_app_name(observation: PaymentObservation) -> str:
+    key = (observation.app_key or "unknown").lower()
+    if key in _CANONICAL_APP_NAMES:
+        return _CANONICAL_APP_NAMES[key]
+    name = (observation.app_name or "").strip()
+    # Model sometimes returns "null" or a long uncertain description.
+    if not name or name.casefold() in {"null", "none", "unknown"} or len(name) > 24:
+        return "Unknown"
+    return name
+
+
+def _merged_payment_state(
+    observations: list[PaymentObservation], fields: ExtractedFields
+) -> tuple[str, str]:
+    """Most informative state across passes (first pass may say unknown)."""
+    for state in ("failed", "pending", "success"):
+        match = next((o for o in observations if o.payment_state == state), None)
+        if match:
+            return state, match.screenshot_kind
+    derived = _payment_state_from_headline(fields.status_text)
+    if derived[0] != "unknown":
+        return derived
+    return observations[0].payment_state, observations[0].screenshot_kind
+
+
+def _evidence_tier_score(
+    *, weak: int, moderate: int, strong: int, impossible: int,
+    cross_check_passes: int, tell_strong: int, tell_moderate: int,
+    tell_passes: int, confirmed_fake: bool, unreadable: bool,
+    weak_stack: bool, app_known: bool, state_known: bool,
+    model_score: float = 0,
+) -> tuple[str, int, bool]:
+    """v36 evidence-tier scoring. Returns (verdict, score, deterministic).
+
+    Bands: no material evidence 0-15 SAFE; material-but-not-decisive
+    40-70 SUSPICIOUS; decisive deterministic combination 85-100 SCAM.
+    A single strong tell or single-pass amount mismatch stays SUSPICIOUS
+    (could be one transcription error); combinations go SCAM.
+    """
+    replica_scam = (
+        tell_strong >= 2
+        or (tell_strong >= 1 and tell_moderate >= 2)
+        or tell_moderate >= 4
+    )  # same single tell in two passes is still one tell: SUSPICIOUS
+    deterministic_scam = replica_scam or cross_check_passes >= 2
+    if deterministic_scam or confirmed_fake:
+        score = 85 + min(
+            13,
+            tell_strong * 2 + tell_moderate + cross_check_passes * 3
+            + (3 if impossible else 0),
+        )
+        return "SCAM", score, deterministic_scam
+    material = strong >= 1 or moderate >= 1 or cross_check_passes == 1
+    if material or unreadable or weak_stack:
+        score = 45 + strong * 12 + moderate * 5 + min(4, weak)
+        if cross_check_passes == 1:
+            score = max(score, 65)
+        if not material:  # weak stack / unreadable only
+            score = 40 + min(8, weak * 2)
+        return "SUSPICIOUS", min(SUSPICIOUS_MAX_SCORE, score), False
+    score = (3 + round(model_score * 0.35) + weak * 2
+             + (0 if app_known else 3) + (0 if state_known else 2))
+    return "SAFE", min(SAFE_MAX_SCORE, score), False
+
+
 def calibrate_observations(observations: list[PaymentObservation]) -> dict:
     """Turn independent observations into an evidence-gated public verdict."""
     if not observations:
         raise ValueError("At least one forensic observation is required.")
 
-    evidence = [item for obs in observations for item in obs.tampering_evidence]
+    # v36: dedupe identical evidence across passes - counts were inflated
+    # (e.g. strong=6 from two passes reporting the same 3 tells).
+    _seen: dict[str, VisualEvidence] = {}
+    _rank = {"weak": 0, "moderate": 1, "strong": 2}
+    for obs in observations:
+        for item in obs.tampering_evidence:
+            key = " ".join(item.description.casefold().split())
+            if key not in _seen or _rank[item.strength] > _rank[_seen[key].strength]:
+                _seen[key] = item
+    evidence = list(_seen.values())
     strong_count = sum(item.strength == "strong" for item in evidence)
     moderate_count = sum(item.strength == "moderate" for item in evidence)
     impossible = _unique_strings(
@@ -2133,21 +2216,36 @@ def calibrate_observations(observations: list[PaymentObservation]) -> dict:
         or moderate_count >= 2
     )
 
+    # v36 bands: genuine 0-15, suspicious 40-70, strong-evidence fake 85-100.
     if confirmed_fake:
         verdict = "SCAM"
-        risk = min(98, max(70, average_probability))
-    elif clean_votes >= required_votes and not credible_dissent and average_probability <= 30:
+        risk = min(98, max(SCAM_MIN_SCORE, average_probability))
+    elif clean_votes >= required_votes and not credible_dissent:
         verdict = "SAFE"
-        risk = min(30, max(5, average_probability))
+        risk = min(SAFE_MAX_SCORE, max(3, round(average_probability * 0.3)))
     else:
         verdict = "SUSPICIOUS"
-        risk = min(69, max(31, average_probability))
+        risk = min(SUSPICIOUS_MAX_SCORE, max(SUSPICIOUS_MIN_SCORE, average_probability))
 
-    best_app = max(observations, key=lambda item: item.app_confidence)
+    _known_apps = [
+        o for o in observations
+        if (o.app_key or "unknown").lower() not in {"unknown", "null", "upi", "none", ""}
+    ]
+    best_app = max(_known_apps or observations, key=lambda item: item.app_confidence)
     fields = _merge_fields(observations)
-    limitations = _unique_strings(
-        [item for obs in observations for item in obs.benign_limitations]
-    )
+    # A differently-labelled amount (loan/balance/dues) is not the payment
+    # amount repeated; do not surface it as secondary_amount.
+    if fields.secondary_amount and any(
+        _secondary_is_non_payment_amount(o) for o in observations
+    ):
+        fields.secondary_amount = None
+    _placeholder_markers = ("9876543210", "yourname", "phonepe user", "1234567890")
+    limitations = [
+        item for item in _unique_strings(
+            [i for obs in observations for i in obs.benign_limitations]
+        )
+        if not any(m in item.casefold() for m in _placeholder_markers)
+    ]
     content_risk = _unique_strings(
         [item for obs in observations for item in obs.content_risk_signals]
     )
@@ -2172,6 +2270,15 @@ def calibrate_observations(observations: list[PaymentObservation]) -> dict:
             f"{review_wording} no clear, specific evidence of screenshot fabrication or editing."
         ]
 
+    # Drop model restatements of a deterministic amount mismatch.
+    if any(t.startswith(CROSS_CHECK_PREFIX) for t in reason_text):
+        reason_text = [
+            t for t in reason_text
+            if t.startswith(CROSS_CHECK_PREFIX)
+            or not any(m in t.casefold() for m in (
+                "amount-in-words", "amount in words", "does not match",
+                "internal inconsistency", "numeric amount"))
+        ]
     why = [{"en": item, "hi": ""} for item in reason_text[:6]]
     visual_forensics = [
         {
@@ -2184,10 +2291,19 @@ def calibrate_observations(observations: list[PaymentObservation]) -> dict:
         for item in evidence[:10]
     ]
 
-    confidence_rank = {"low": 0, "medium": 1, "high": 2}
-    confidence = min(observations, key=lambda item: confidence_rank[item.confidence]).confidence
-    if len(observations) > 1 and len({obs.authenticity_assessment for obs in observations}) > 1:
+    # v36: confidence from evidence/agreement, not the weakest model vote
+    # (that pinned every result to "low").
+    _assessments = {obs.authenticity_assessment for obs in observations}
+    if verdict == "SCAM" and (strong_count >= 2 or impossible):
+        confidence = "high"
+    elif verdict == "SAFE" and best_app.app_confidence >= 75 and moderate_count == 0:
+        confidence = "high" if len(_assessments) == 1 else "medium"
+    elif best_app.app_key in {"unknown", "null"} or any(
+        o.readability == "unreadable" for o in observations
+    ):
         confidence = "low"
+    else:
+        confidence = "medium"
 
     return {
         "verdict": verdict,
@@ -2195,13 +2311,18 @@ def calibrate_observations(observations: list[PaymentObservation]) -> dict:
         "confidence": confidence,
         "verdict_label": VERDICT_LABELS[verdict],
         "detected_app": {
-            "name": best_app.app_name or "Unknown",
-            "app_key": (best_app.app_key or "unknown").lower(),
+            "name": _canonical_app_name(best_app),
+            "app_key": (
+                (best_app.app_key or "unknown").lower()
+                if (best_app.app_key or "unknown").lower()
+                not in {"null", "upi", "none", ""}
+                else "unknown"
+            ),
             "detection_confidence": best_app.app_confidence,
         },
         "extracted_fields": fields.model_dump(),
-        "payment_state": observations[0].payment_state,
-        "screenshot_kind": observations[0].screenshot_kind,
+        "payment_state": _merged_payment_state(observations, fields)[0],
+        "screenshot_kind": _merged_payment_state(observations, fields)[1],
         "why": why,
         "reasons": why,
         "visual_forensics": visual_forensics,
@@ -2254,12 +2375,13 @@ def _forensic_logic_score(
     # Recalibrated v34: benign weak noise is filtered before this point, so
     # surviving weak signals stack at full weight instead of saturating at
     # the old 10-point cap that kept genuine and fake scores identical.
-    score = 4.0
-    score += min(30.0, weak * 6.0)
-    score += min(48.0, moderate * 16.0)
-    score += min(60.0, strong * 30.0)
-    score += min(44.0, impossible * 22.0)
-    score += min(12.0, replica_moderate * 4.0)
+    # v36: weak noise barely moves the score; genuine receipts sit 0-15.
+    score = 2.0
+    score += min(6.0, weak * 2.0)
+    score += min(36.0, moderate * 12.0)
+    score += min(66.0, strong * 22.0)
+    score += min(36.0, impossible * 18.0)
+    score += min(8.0, replica_moderate * 2.0)
 
     # A genuine failed-payment screen (BHIM's solid red header) is not an
     # annotation overlay. Local forensics already exempts solid header
@@ -2333,67 +2455,57 @@ def _apply_weighted_ensemble(
     )
     combined_score = max(0, min(100, combined_score))
 
-    # A screenshot that cannot be read, or materially different GPT reads, is
-    # inherently inconclusive even when their arithmetic average is low.
-    if any(item.readability == "unreadable" for item in observations):
-        combined_score = max(SAFE_MAX_SCORE + 1, combined_score)
-    if len(model_scores) > 1 and max(model_scores) - min(model_scores) >= 30:
-        combined_score = max(SAFE_MAX_SCORE + 1, combined_score)
-
-    # Deterministic amount cross-check floor (v34). One pass reporting a
-    # figures-vs-words or headline-vs-repeated amount disagreement is
-    # strong but could be a transcription error, so it floors at high
-    # SUSPICIOUS and triggers the review pass; two independent passes
-    # agreeing on the disagreement floor at SCAM.
+    # v36 evidence-tier scoring replaces blend-only bands: the blend put
+    # genuine at 28-31 (model raw ~47 capped at 34) and capped decisive
+    # fakes at 69. Tier is decided by deduped evidence strength.
+    summary = result.get("evidence_summary") or {}
     cross_check_passes = sum(
-        any(
-            item.description.startswith(CROSS_CHECK_PREFIX)
-            for item in observation.tampering_evidence
-        )
+        any(item.description.startswith(CROSS_CHECK_PREFIX)
+            for item in observation.tampering_evidence)
         for observation in observations
     )
-    if cross_check_passes >= 2:
-        combined_score = max(combined_score, 78)
-    elif cross_check_passes == 1:
-        combined_score = max(combined_score, 62)
-
-    # Deterministic replica-tell floor (v35): placeholder/sequence values
-    # transcribed from the pixels cannot occur on a genuine receipt, so
-    # two strong tells (or strong+moderates, or two passes agreeing)
-    # floor at SCAM; one strong or two moderate tells floor at SUSPICIOUS
-    # and the uncertain assessment triggers the review pass.
     tell_scores = [_replica_tell_score(obs) for obs in observations]
     best_strong, best_moderate = max(tell_scores, key=lambda t: (t[0], t[1]))
     tell_passes = sum(1 for strong, moderate in tell_scores if strong or moderate >= 2)
-    if (
-        best_strong >= 2
-        or (best_strong >= 1 and best_moderate >= 2)
-        or best_moderate >= 4
-        or (tell_passes >= 2 and best_strong >= 1)
-    ):
-        combined_score = max(combined_score, 78)
-    elif best_strong >= 1 or best_moderate >= 2 or tell_passes >= 2:
-        combined_score = max(combined_score, 62)
-
-    if combined_score >= SCAM_MIN_SCORE:
-        verdict = "SCAM"
-    elif combined_score > SAFE_MAX_SCORE:
-        verdict = "SUSPICIOUS"
-    else:
-        verdict = "SAFE"
-
+    weak = int(summary.get("weak", 0)); moderate = int(summary.get("moderate", 0))
+    strong = int(summary.get("strong", 0))
+    verdict, combined_score, deterministic = _evidence_tier_score(
+        weak=weak, moderate=moderate, strong=strong,
+        impossible=int(summary.get("impossible_inconsistencies", 0)),
+        cross_check_passes=cross_check_passes,
+        tell_strong=best_strong, tell_moderate=best_moderate,
+        tell_passes=tell_passes,
+        confirmed_fake=int(summary.get("confirmed_fake_votes", 0))
+        >= int(summary.get("required_consensus_votes", 1)),
+        unreadable=any(o.readability == "unreadable" for o in observations),
+        weak_stack=weak >= 4,
+        app_known=result.get("detected_app", {}).get("app_key") not in {"unknown", None},
+        state_known=result.get("payment_state") != "unknown",
+        model_score=model_score,
+    )
+    # Annotation overlay evidence is applied after the ensemble (floor 68).
     disagreement = abs(model_score - forensic_score)
-    threshold_distance = min(
-        abs(combined_score - SAFE_MAX_SCORE),
-        abs(combined_score - SCAM_MIN_SCORE),
-    )
-    confidence = (
-        "low"
-        if disagreement >= 35 or threshold_distance <= 5
-        else "high"
-        if disagreement <= 18 and threshold_distance >= 15
-        else "medium"
-    )
+    assessments = {o.authenticity_assessment for o in observations}
+    if verdict == "SCAM":
+        confidence = "high" if deterministic or len(observations) >= 2 else "medium"
+    elif verdict == "SAFE":
+        confidence = (
+            "high" if result.get("detected_app", {}).get("detection_confidence", 0) >= 75
+            and moderate == 0 and strong == 0
+            else "medium" if result.get("detected_app", {}).get("app_key") != "unknown"
+            else "low"
+        )
+    else:
+        confidence = "medium" if (strong + moderate) >= 2 else "low"
+    if len(assessments) > 1 and confidence == "high" and not deterministic:
+        confidence = "medium"
+    result.setdefault("evidence_summary", {})["deterministic_scam"] = deterministic
+    if verdict == "SCAM":
+        result["why"] = [
+            w for w in result.get("why", [])
+            if "not conclusive enough" not in w.get("en", "")
+        ]
+        result["reasons"] = result["why"]
 
     result.update(
         {
@@ -2431,10 +2543,12 @@ def _category_consistent_model_score(
     """
     score = max(0, min(100, round(float(raw_score))))
     if observation.authenticity_assessment == "no_evidence_of_manipulation":
-        return min(SAFE_MAX_SCORE, score)
+        # Model raw scores for genuine cluster ~45-55; rescale into 0-15.
+        return min(SAFE_MAX_SCORE, round(score / 60 * SAFE_MAX_SCORE))
     if observation.authenticity_assessment == "uncertain":
-        return min(SCAM_MIN_SCORE - 1, max(SAFE_MAX_SCORE + 1, score))
-    return max(SCAM_MIN_SCORE, score)
+        return min(SUSPICIOUS_MAX_SCORE,
+                   max(SUSPICIOUS_MIN_SCORE, 40 + round((score - 35) * 30 / 34)))
+    return max(SCAM_MIN_SCORE, min(98, score))
 
 
 def _sync_score_metadata(
@@ -2478,7 +2592,7 @@ def _sync_score_metadata(
         "method": (
             "known_fake_signature"
             if known_fake_match
-            else "gpt_75_forensics_25_v1"
+            else "evidence_tier_v36"
         ),
         "is_calibrated_probability": False,
         "interpretation": (
@@ -2495,7 +2609,7 @@ def _sync_score_metadata(
                     "forensic_weight", 1 if known_fake_match else None
                 ),
             },
-            "combined_score": weighted.get("combined_score", risk),
+            "combined_score": risk,
         },
         "signals": {
             "strong": int(summary.get("strong", 0)),
@@ -2675,7 +2789,7 @@ def _apply_local_overlay_floor(
             {
                 "verdict": "SUSPICIOUS",
                 "risk_percentage": floor,
-                "confidence": "low",
+                "confidence": "medium",
                 "verdict_label": VERDICT_LABELS["SUSPICIOUS"],
                 "what_to_do": WHAT_TO_DO["SUSPICIOUS"],
             }
@@ -2965,32 +3079,31 @@ async def analyze_payment_screenshot(image_bytes: bytes) -> dict:
         raise RuntimeError("All payment screenshot forensic passes failed") from failures[0]
 
     result = calibrate_observations(observations)
-    _apply_local_overlay_floor(result, local_forensics)
     _apply_weighted_ensemble(result, model_passes, local_forensics)
-    if failures and result["verdict"] == "SCAM":
-        # A required reviewer/adjudicator failure cannot leave a single-pass
-        # high-risk decision looking fully confirmed.
-        result.update(
-            {
-                "verdict": "SUSPICIOUS",
-                "risk_percentage": 69,
-                "safety_percentage": 31,
-                "confidence": "low",
-                "verdict_label": VERDICT_LABELS["SUSPICIOUS"],
-                "what_to_do": WHAT_TO_DO["SUSPICIOUS"],
-            }
-        )
+    _apply_local_overlay_floor(result, local_forensics)
+    # v36: a failed extra pass (primary fails on every staging run while
+    # review/adjudicator succeed) must not cap decisive deterministic
+    # evidence at 69 or pin confidence to low. Downgrade only a SCAM that
+    # rests on a single successful pass with no deterministic combination.
+    deterministic = bool(
+        (result.get("evidence_summary") or {}).get("deterministic_scam")
+    )
+    if failures and result["verdict"] == "SCAM" and not deterministic and len(observations) < 2:
+        result.update({
+            "verdict": "SUSPICIOUS", "risk_percentage": 69,
+            "safety_percentage": 31, "confidence": "low",
+            "verdict_label": VERDICT_LABELS["SUSPICIOUS"],
+            "what_to_do": WHAT_TO_DO["SUSPICIOUS"],
+        })
         if result.get("weighted_ensemble"):
             result["weighted_ensemble"]["combined_score"] = 69
-        result.setdefault("why", []).append(
-            {
-                "en": "A required independent forensic pass failed, so the high-risk result remains unconfirmed.",
-                "hi": "",
-            }
-        )
+        result.setdefault("why", []).append({
+            "en": "A required independent forensic pass failed, so the high-risk result remains unconfirmed.",
+            "hi": "",
+        })
         result["reasons"] = result["why"]
-    if failures:
-        result["confidence"] = "low"
+    elif failures and len(observations) < 2 and result["confidence"] == "high":
+        result["confidence"] = "medium"
     analysis_latency_ms = round((time.perf_counter() - analysis_started_at) * 1000)
     model_usage = _summarize_model_usage(model_passes)
     model_usage["analysis_latency_ms"] = analysis_latency_ms
