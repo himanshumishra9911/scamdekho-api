@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - dependency is present in production
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-ANALYSIS_VERSION = "payment-vision-v33"
+ANALYSIS_VERSION = "payment-vision-v35.1"
 # GPT-5 mini is the highest-quality direct-vision model that still fits the
 # product's measured ~$0.0014/check operating envelope.  Confirmed local
 # signatures and cache hits continue to bypass the model entirely.
@@ -131,6 +131,12 @@ MODEL_PRICING_USD_PER_MTOK = {
 
 class ExtractedFields(BaseModel):
     amount: str | None
+    # Deterministic cross-field checks (v34): the amount repeated in words
+    # ("Rupees Five Hundred Only") and any second figures amount shown for the
+    # same payment (debited/credited/from/to rows). Transcribed exactly and
+    # never reconciled by the model; code compares them against `amount`.
+    amount_in_words: str | None = None
+    secondary_amount: str | None = None
     transaction_id: str | None
     upi_id: str | None
     recipient_name: str | None
@@ -139,6 +145,9 @@ class ExtractedFields(BaseModel):
     timestamp: str | None
     status_text: str | None
     transaction_label: str | None = None
+    # v35: exact transcription of all visible receipt text (spelling kept),
+    # so code can check placeholder/spelling/layout tells the model glosses.
+    visible_text: str | None = None
 
 
 class VisualEvidence(BaseModel):
@@ -196,11 +205,14 @@ class ReplicaTriage(BaseModel):
     transaction_label: str | None
     transaction_id: str | None
     amount: str | None
+    amount_in_words: str | None = None
+    secondary_amount: str | None = None
     upi_id: str | None
     recipient_name: str | None
     sender_name: str | None
     bank_name: str | None
     timestamp: str | None
+    visible_text: str | None = None
     readability: Literal["clear", "partial", "unreadable"]
     wording_errors: list[str]
     app_identity_conflicts: list[str]
@@ -269,24 +281,30 @@ Populate every schema field. Put possible scam context in content_risk_signals, 
 ANALYST_PROMPT = """Inspect the whole screenshot carefully.
 
 1. Identify the paying app only when supported by visible UI branding; otherwise use Unknown. Never infer the paying app from a recipient UPI handle or bank name.
-2. Transcribe the success heading, transaction-ID label/value, and other visible fields exactly; do not silently correct spelling.
+2. Transcribe the success heading, transaction-ID label/value, and other visible fields exactly; do not silently correct spelling. Include amount_in_words exactly as shown. Include secondary_amount only when the same payment amount is repeated for this transaction (debited/credited/paid/received/from/to rows), even when it disagrees with the headline; never use a differently-labelled amount such as loan amount, outstanding/balance, credit limit, total dues or EMI schedule as secondary_amount, because those legitimately differ from the amount paid.
 3. Separate payment state from screenshot authenticity.
 4. Look for localized editing artifacts, impossible internal contradictions, and combinations of replica-app signals. A clean fake-app render may have no paste boundary.
 5. List benign limitations so they are not reused as fraud evidence.
 6. Estimate fake_probability for screenshot fabrication/editing only.
+
+Transcribe visible_text as every visible receipt line exactly, spelling included. Placeholder values (PhonePe User, yourname@, 9876543210, 1234567890 sequences, XXXX 1234), amount-in-words on PhonePe/BHIM/Navi/Google Pay, non-existent layouts (purple PhonePe header with DONE button, Paytm "100% SECURE PAYMENTS" footer), a Banking Name/recipient label with no value before the next field label (a label above its value, as on BHIM receipts, is not blank), and ungrouped large amounts (₹ 100000) are replica/generator tells; report combinations as replica_app evidence.
 
 Use clear_manipulation only when at least one strong, specific item exists in tampering_evidence or an impossible contradiction is directly visible."""
 
 
 REPLICA_TRIAGE_PROMPT = """Judge the authenticity of this submitted payment screenshot directly from its pixels. Classify it as likely_genuine, uncertain, or likely_replica. This is screenshot authenticity, not proof that bank settlement occurred.
 
-Identify the paying app only from visible UI branding. Transcribe the heading, transaction label/ID, amount, UPI ID, names, bank, and time exactly; use null when unreadable. Never infer the app from a UPI-handle domain or bank.
+Identify the paying app only from visible UI branding. Transcribe the heading, transaction label/ID, amount, UPI ID, names, bank, and time exactly; use null when unreadable. Never infer the app from a UPI-handle domain or bank. App identity cues: a "PhonePe Transaction ID" label means PhonePe even when the recipient is a Paytm merchant handle; a "Navi transaction ID" label, green header with HELP, or People/Split payment controls mean Navi; a minimal screen with a blue tick, "Paid to", "Powered by UPI" and a Google Pay wordmark means Google Pay; "BHIM - Bharat's Own Payments App" means BHIM. A red BHIM header reading "Payment Failed" is a genuine failed-payment state, not an overlay.
+
+Transcribe amount_in_words exactly when the amount is also written in words (for example "Rupees Five Hundred Only"), and secondary_amount only when the same payment amount is repeated in figures for this transaction (debited/credited/paid/received/from/to rows); never use a differently-labelled amount such as loan amount, outstanding/balance, credit limit, total dues or EMI schedule, which legitimately differs from the amount paid. Never reconcile or correct these values to match the headline amount; if they disagree with it, also report the disagreement in transaction_format_anomalies with both values. Compare the headline amount's glyphs, font weight, baseline, spacing, anti-aliasing and background against neighbouring text: a pasted/edited amount often differs in one of these.
 
 Look for independent visible signals across: (1) system wording, (2) app/provider identity, (3) transaction-label/ID coherence, and (4) component, icon, bank, or pixel style. Fake-app screens can be pixel-clean. A single typo, unfamiliar layout, crop, compression, missing field, short/alphanumeric ID, cross-app handle, ad, reward panel, theme, language, OS, or app-version difference is not manipulation. Use likely_replica only for clear editing or at least two mutually supporting signal families with no plausible benign explanation.
 
 A third-party fake/generator label establishes a fabricated presented image. A scam/fraud/savdhan/beware caption overlapping receipt controls establishes an annotated image: use uncertain unless separate evidence proves the underlying UI was fabricated.
 
 Set replica_probability continuously: 0-34 likely_genuine, 35-69 uncertain, 70-100 likely_replica. Do not default to round template values such as 25/50/75/99; vary it with evidence quantity, independence, visibility, and strength. An overlapping warning annotation is normally 45-69.
+
+Transcribe visible_text as every visible receipt line exactly, spelling included, joined with " | " (max ~1200 chars); never correct spelling such as "sucessfully". Replica/generator tells to report in the matching signal lists: placeholder values (PhonePe User, yourname@, username@, 9876543210, 1234567890 digit sequences, XXXX 1234, John Doe, dummy/example/test handles); amount in words on PhonePe/BHIM/Navi/Google Pay screens (those apps do not print "Rupees ... Only" - Paytm does); a purple PhonePe header with a DONE button or "Your payment has been processed successfully" (not a real PhonePe layout - real PhonePe success is a dark or green-header transaction page); Paytm receipts claiming "100% SECURE PAYMENTS" or a "PAYMENT RECEIPT" heading with no Powered-by-UPI/bank footer; Google Pay timestamps in 24-hour form without a year; a Banking Name/recipient label with no value before the next field label (BHIM prints the recipient under a "Banking Name" label - that is not blank; blank remarks/note fields are normal) or missing recipient name on a success screen; large amounts printed without Indian comma grouping (₹ 100000). One tell alone is a signal, not proof; combinations are replica evidence.
 
 Keep every evidence/limitation/reason list to at most two short items and each item under 16 words. Populate every schema field."""
 
@@ -689,6 +707,19 @@ def _is_negated_evidence_claim(claim: str) -> bool:
             "without any ",
             "does not show",
             "cannot identify",
+            "none visible",
+            "none detected",
+            "no consistent pixel",
+            "not necessarily suspicious",
+            "plausible but not verified",
+            "look internally consistent",
+            "looks internally consistent",
+            "consistent bhim-style",
+            "consistent icons",
+            "fonts/icons match",
+            "match one ui",
+            "looks coherent",
+            "look coherent",
         )
     )
 
@@ -696,6 +727,13 @@ def _is_negated_evidence_claim(claim: str) -> bool:
 def _is_benign_replica_claim(group_name: str, claim: str) -> bool:
     """Reject common model claims that the prompt explicitly defines as benign."""
     normalized = " ".join(claim.casefold().split())
+    # A claimed disagreement between two amount fields is exactly the
+    # deterministic cross-check signal; never filter it as benign noise.
+    if "amount" in normalized and any(
+        marker in normalized
+        for marker in ("mismatch", "disagree", "differ", "inconsistent", "words")
+    ):
+        return False
     if _is_negated_evidence_claim(claim):
         return True
     soft_wording_markers = (
@@ -714,6 +752,22 @@ def _is_benign_replica_claim(group_name: str, claim: str) -> bool:
         "receipt-style",
         "generic heading",
         "powered by",
+        "generic placeholder",
+        "generic but consistent",
+        "future",
+        "missing",
+        "unspecified",
+        "no app/provider branding",
+        "no payer",
+        "no payee",
+        "not shown",
+        "date format",
+        "year style",
+        "english only",
+        "verified paytm merchant",
+        "split with space",
+        "lowercase/uppercase variation",
+        "casing variation",
     )
     interoperability_markers = (
         "recipient line",
@@ -750,6 +804,15 @@ def _is_benign_replica_claim(group_name: str, claim: str) -> bool:
         "generic",
         "future date",
         "timestamp",
+        "differs from typical",
+        "differs slightly",
+        "style differs",
+        "match embedded receipt",
+        "no distinct app header",
+        "multiple providers",
+        "app identity is visible",
+        "chip style",
+        "future",
     )
     if group_name == "wording" and any(
         heading in normalized
@@ -763,6 +826,40 @@ def _is_benign_replica_claim(group_name: str, claim: str) -> bool:
             marker in normalized
             for marker in interoperability_markers + presentation_markers
         )
+    if group_name == "transaction format":
+        # Baseline (23 Dec 2026) showed these claims on genuine screenshots
+        # as often as on edited fakes: a 12-digit UTR is the normal UPI
+        # reference, dates in the receipt are not evidence, and masked or
+        # missing fields are presentation variants. Counting them as weak
+        # evidence only added the same noise floor to every result.
+        transaction_benign_markers = (
+            "future",
+            "12 digit",
+            "12-digit",
+            "masked",
+            "missing",
+            "without reference",
+            "without a clear",
+            "lacks a clear",
+            "length varies",
+            "non-typical length",
+            "short (12",
+            "unusually short",
+            "date format",
+            "year style",
+            "generic placeholder",
+            "no payer",
+            "no payee",
+            "not shown",
+            "on paytm",
+            "handle shown as",
+            "handle text appears",
+            "may not match typical",
+            "varies by psp",
+            "two different ids",
+            "also includes google transaction id",
+        )
+        return any(marker in normalized for marker in transaction_benign_markers)
     return False
 
 
@@ -802,6 +899,528 @@ def _is_objective_visual_claim(claim: str) -> bool:
             "smear",
         )
     )
+
+
+# --- Deterministic amount cross-field checks (v34) ---------------------------
+# Baseline 23 Dec 2026: every amount-edited fake was extracted correctly by
+# the vision pass and still scored SAFE, because nothing compared the
+# headline amount against the amount in words or the repeated debited/
+# credited amount. Those comparisons are code-checkable, so code owns them.
+
+_AMOUNT_FIGURES_RE = re.compile(r"\d[\d,]*(?:\.\d{1,2})?")
+
+
+def _parse_amount_figures(value: str | None) -> float | None:
+    """Parse a figures amount such as '₹5,600.00' or 'Rs 1,234.87'."""
+    if not value:
+        return None
+    match = _AMOUNT_FIGURES_RE.search(str(value).replace(" ", ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_NUMBER_SCALES = {
+    "hundred": 100,
+    "thousand": 1_000,
+    "lakh": 100_000,
+    "lac": 100_000,
+    "crore": 10_000_000,
+    "million": 1_000_000,
+}
+
+
+def _parse_amount_words(value: str | None) -> float | None:
+    """Parse an English amount in words, Indian scales included.
+
+    Handles 'Rupees Five Hundred Only', 'Four Thousand Eight Hundred Fifty
+    Rupees', 'One Lakh Twenty Thousand' and a trailing paise part. Returns
+    None when no number word is present so an unreadable transcription can
+    never manufacture a mismatch.
+    """
+    if not value:
+        return None
+    tokens = re.findall(r"[a-z]+", str(value).casefold())
+    if not any(token in _NUMBER_WORDS or token in _NUMBER_SCALES for token in tokens):
+        return None
+
+    def parse_segment(segment: list[str]) -> float | None:
+        total = 0.0
+        current = 0.0
+        seen_number = False
+        for token in segment:
+            if token in {"rupee", "rupees", "only", "and", "rs", "inr", "paise"}:
+                continue
+            if token in _NUMBER_WORDS:
+                seen_number = True
+                current += _NUMBER_WORDS[token]
+            elif token in _NUMBER_SCALES:
+                seen_number = True
+                scale = _NUMBER_SCALES[token]
+                if scale == 100:
+                    current = max(current, 1) * scale
+                else:
+                    total += max(current, 1) * scale
+                    current = 0.0
+        return total + current if seen_number else None
+
+    if "paise" in tokens:
+        index = tokens.index("paise")
+        before, after = tokens[:index], tokens[index + 1 :]
+        paise_value = parse_segment(after)
+        if paise_value is not None:
+            # "Rupees Five Hundred and Paise Fifty Only"
+            rupees_value = parse_segment(before) or 0.0
+            return rupees_value + paise_value / 100.0
+        # "Five Hundred Rupees and Fifty Paise": the trailing number group
+        # before "paise" is the paise amount.
+        trailing: list[str] = []
+        for token in reversed(before):
+            if token in _NUMBER_WORDS:
+                trailing.append(token)
+            else:
+                break
+        if trailing and len(trailing) < len(before):
+            rupees_value = parse_segment(before[: -len(trailing)]) or 0.0
+            paise_value = parse_segment(list(reversed(trailing))) or 0.0
+            return rupees_value + paise_value / 100.0
+        if trailing:
+            return (parse_segment(before) or 0.0) / 100.0
+    return parse_segment(tokens)
+
+
+def _amounts_disagree(left: float, right: float) -> bool:
+    """True when two parsed amounts differ beyond rounding/paise noise."""
+    return abs(left - right) > max(0.51, 0.001 * max(left, right))
+
+
+CROSS_CHECK_PREFIX = "Amount cross-check mismatch"
+
+
+
+# Amounts printed under these labels describe something other than this
+# payment (loan principal, balance, limit, dues), so they legitimately
+# differ from the headline paid amount and must never be cross-checked
+# against it. Staging v35 flagged a genuine Navi loan receipt: headline
+# dues clearance ₹3,500 vs "Loan amount ₹10,000" read as secondary_amount.
+_NON_PAYMENT_AMOUNT_LABELS = (
+    "loan amount", "loan balance", "outstanding", "available balance",
+    "account balance", "wallet balance", "bank balance", "balance",
+    "credit limit", "loan limit", "available limit", "total dues",
+    "amount due", "due amount", "principal", "emi amount", "emi schedule",
+    "total loan", "sanctioned amount", "disbursed amount",
+)
+
+
+def _visible_segments(visible_text: str | None) -> list[str]:
+    if not visible_text:
+        return []
+    return [seg.strip() for seg in re.split(r"[|\n]", visible_text) if seg.strip()]
+
+
+def _secondary_is_non_payment_amount(observation: PaymentObservation) -> bool:
+    """True when secondary_amount is labelled as a non-payment amount."""
+    raw = (observation.fields.secondary_amount or "").casefold()
+    if any(label in raw for label in _NON_PAYMENT_AMOUNT_LABELS):
+        return True
+    secondary = _parse_amount_figures(observation.fields.secondary_amount)
+    if secondary is None:
+        return False
+    segments = _visible_segments(observation.fields.visible_text)
+    for index, segment in enumerate(segments):
+        seg_value = _parse_amount_figures(segment)
+        if seg_value is None or _amounts_disagree(seg_value, secondary):
+            continue
+        # Label may be in the same segment ("Loan amount ₹10,000") or the
+        # preceding segment ("Loan amount | ₹10,000", Navi layout).
+        context = segment.casefold()
+        if index > 0:
+            context = segments[index - 1].casefold() + " " + context
+        if any(label in context for label in _NON_PAYMENT_AMOUNT_LABELS):
+            return True
+    return False
+
+
+def _amount_cross_check_findings(observation: PaymentObservation) -> list[str]:
+    """Return human-readable amount disagreements inside one observation."""
+    findings: list[str] = []
+    headline = _parse_amount_figures(observation.fields.amount)
+    if headline is None:
+        return findings
+    words_value = _parse_amount_words(observation.fields.amount_in_words)
+    if words_value is not None and _amounts_disagree(headline, words_value):
+        findings.append(
+            f"{CROSS_CHECK_PREFIX}: headline amount "
+            f"{observation.fields.amount} disagrees with amount in words "
+            f'"{observation.fields.amount_in_words}"'
+        )
+    secondary = _parse_amount_figures(observation.fields.secondary_amount)
+    if (
+        secondary is not None
+        and not _secondary_is_non_payment_amount(observation)
+        and _amounts_disagree(headline, secondary)
+    ):
+        findings.append(
+            f"{CROSS_CHECK_PREFIX}: headline amount "
+            f"{observation.fields.amount} disagrees with repeated amount "
+            f"{observation.fields.secondary_amount}"
+        )
+    return findings
+
+
+def _apply_amount_cross_checks(observation: PaymentObservation) -> PaymentObservation:
+    """Promote amount disagreements to strong, code-owned evidence.
+
+    Idempotent: re-running on an already-checked observation is a no-op.
+    A single pass mismatch floors the verdict at SUSPICIOUS (see ensemble);
+    two independent passes agreeing on the mismatch floor it at SCAM, which
+    protects genuine screenshots from one noisy transcription.
+    """
+    if any(
+        item.description.startswith(CROSS_CHECK_PREFIX)
+        for item in observation.tampering_evidence
+    ):
+        return observation
+    findings = _amount_cross_check_findings(observation)
+    if not findings:
+        return observation
+    for finding in findings:
+        observation.tampering_evidence.append(
+            VisualEvidence(
+                category="transaction_data",
+                strength="strong",
+                description=finding,
+                location="amount fields",
+                observed_text=finding,
+            )
+        )
+        if finding not in observation.impossible_inconsistencies:
+            observation.impossible_inconsistencies.append(finding)
+    if observation.authenticity_assessment == "no_evidence_of_manipulation":
+        observation.authenticity_assessment = "uncertain"
+    observation.fake_probability = max(observation.fake_probability, 55)
+    return observation
+
+
+# --- Deterministic replica/generator tells (v35) ----------------------------
+# Real fakes supplied 23 Dec 2026 are replica/template renders (fake-creator
+# apps, AI-generated screens), internally consistent on amounts, so v34
+# cross-checks cannot see them. But their placeholder data, digit sequences,
+# spelling, missing fields and non-existent layouts are code-checkable from
+# the transcribed fields/visible_text. Genuine set (21) was replayed to keep
+# every rule below silent on real receipts.
+
+REPLICA_TELL_PREFIX = "Replica tell"
+
+_PLACEHOLDER_PATTERNS = (
+    (r"\b(?:phonepe|paytm|google ?pay|gpay|bhim|navi) user\b", "generic app-user placeholder name"),
+    (r"\byour ?name\b|\busername@|\byourname@|\byour ?upi\b", "yourname/username placeholder"),
+    (r"\bjohn doe\b|\bjane doe\b|\btest user\b|\bdummy\b|\bexample@|\bsample (?:name|user)\b", "sample/dummy placeholder"),
+    (r"\b9876543210\b", "sequential placeholder digits"),
+    (r"x{2,}[\s-]*1234\b", "masked account ending in placeholder 1234"),
+)
+_SPELLING_TELLS = (
+    "sucessfully", "succesfully", "successfull ", "payement", "recieved",
+    "transction", "ammount", "balence", "verifed", "completeted",
+    "sucessful", "paymnet", "transection", "debitied", "creditied",
+)
+# Apps that never print the amount in words on a success screen (Paytm does).
+_NO_WORDS_APPS = {"phonepe", "bhim", "navi", "google_pay"}
+
+
+
+# Field labels that can legitimately follow a name label in visible_text.
+# A name label is only "blank" when the next segment is another label (or
+# nothing follows); when the next segment is a value, the label sits above
+# its value - genuine BHIM receipts print "Banking Name | ZEPTONOW", which
+# the v35 pipe regex misread as blank on all 6 genuine BHIM screenshots.
+_KNOWN_FIELD_LABELS = {
+    "transfer details", "transaction id", "upi transaction id",
+    "navi transaction id", "phonepe transaction id", "date & time",
+    "date and time", "to upi id", "from upi id", "remarks", "remark",
+    "note", "debited account", "debited from", "credited to",
+    "credited account", "paid to", "received from", "payment mode",
+    "loan details", "loan amount", "annual interest", "banking name",
+    "bank name", "recipient name", "merchant name", "sender name",
+    "more details", "view history", "share receipt", "share screenshot",
+    "home", "retry", "help", "process details", "hide details",
+    "powered by", "status", "amount", "reference id", "reference number",
+    "utr", "utr number", "transaction details", "payment details",
+    "manage loan", "split this expense", "upi help", "done",
+}
+_CRITICAL_NAME_LABEL = re.compile(
+    r"^(merchant|recipient|sender|banking|bank) name\s*[:\-]?\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _has_blank_critical_name_label(observation: PaymentObservation) -> bool:
+    """True for a Banking/recipient name label with no value (replica tell).
+
+    Exempts BHIM entirely (its "Banking Name" label heads the recipient
+    value, and blank remarks-style fields are normal there) and any label
+    whose value appears inline or in the following segment.
+    """
+    if (observation.app_key or "").casefold() == "bhim":
+        return False
+    segments = _visible_segments(observation.fields.visible_text)
+    for index, segment in enumerate(segments):
+        match = _CRITICAL_NAME_LABEL.match(segment)
+        if not match:
+            continue
+        if match.group(2).strip():
+            continue  # inline value present
+        following = segments[index + 1] if index + 1 < len(segments) else None
+        if following is None:
+            return True
+        normalised = following.strip().rstrip(":").casefold()
+        if normalised in _KNOWN_FIELD_LABELS or _CRITICAL_NAME_LABEL.match(following):
+            return True
+        # Next segment is the value printed under the label: not blank.
+    return False
+
+
+def _replica_tell_findings(observation: PaymentObservation) -> list[tuple[str, str]]:
+    """Return (strength, description) deterministic replica tells."""
+    f = observation.fields
+    haystack = " | ".join(
+        str(v) for v in (
+            f.visible_text, f.recipient_name, f.sender_name, f.upi_id,
+            f.transaction_id, f.bank_name, f.status_text, f.amount,
+            f.transaction_label, f.timestamp,
+        ) if v
+    )
+    text = haystack.casefold()
+    findings: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(strength: str, what: str) -> None:
+        if what not in seen:
+            seen.add(what)
+            findings.append((strength, f"{REPLICA_TELL_PREFIX}: {what}"))
+
+    for pattern, what in _PLACEHOLDER_PATTERNS:
+        if re.search(pattern, text):
+            add("strong", what)
+    if _has_blank_critical_name_label(observation):
+        add("strong", "field label with blank value")
+    # Digit sequences inside a transaction ID (generator filler tail).
+    txn_digits = re.sub(r"\D", "", f.transaction_id or "")
+    if txn_digits.endswith(("1234567890", "9876543210", "0123456789")):
+        add("strong", "transaction ID contains a sequential digit run")
+    for phrase, what in (
+        ("100% secure payments", "non-existent '100% SECURE PAYMENTS' footer"),
+        ("your payment has been processed successfully", "non-existent success wording for this app"),
+        ("payment sent successfully", "generator-style success pill wording"),
+    ):
+        if phrase in text:
+            add("moderate", what)
+    for word in _SPELLING_TELLS:
+        if word in text:
+            add("moderate", f'system-text spelling error "{word.strip()}"')
+            break
+    # Amount in words on an app that never prints it.
+    app_key = (observation.app_key or "").casefold()
+    if app_key in _NO_WORDS_APPS and f.amount_in_words:
+        add("moderate", f"amount in words shown on {observation.app_name}, which does not print it")
+    # Large amount without Indian comma grouping / paise (₹ 100000).
+    amount_raw = (f.amount or "").replace(" ", "")
+    amount_value = _parse_amount_figures(f.amount)
+    if (
+        amount_value is not None and amount_value >= 10000
+        and float(amount_value).is_integer()
+        and "," not in amount_raw and "." not in amount_raw
+    ):
+        add("moderate", f"large amount {f.amount} printed without comma grouping")
+    # Missing critical fields on a success screen: no recipient, no usable
+    # bank name (blank or the literal label), no UPI ID. Genuine received/
+    # BHIM screens keep at least one of these, so all three must be absent.
+    bank = (f.bank_name or "").strip().casefold()
+    loan_context = bool(
+        re.search(r"loan account|dues clearance|loan amount|\bemi\b", text)
+    )
+    if (
+        not loan_context
+        and observation.payment_state == "success"
+        and not (f.recipient_name or "").strip()
+        and bank in {"", "banking name", "bank name", "null", "none"}
+        and not (f.upi_id or "").strip()
+    ):
+        add("moderate", "success screen with blank recipient, banking name and UPI ID")
+    # PhonePe transaction ID embeds YYMMDDHHMMSS; it must agree with the
+    # shown date when both are readable.
+    txn_match = re.match(r"T(\d{2})(\d{2})(\d{2})\d{6}", (f.transaction_id or "").strip())
+    if txn_match and f.timestamp:
+        months = {m: i + 1 for i, m in enumerate(
+            ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
+        date_match = re.search(
+            r"(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{4})",
+            f.timestamp.casefold(),
+        ) or re.search(
+            r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2}),?\s+(\d{4})",
+            f.timestamp.casefold(),
+        )
+        if date_match:
+            groups = date_match.groups()
+            if groups[0].isdigit():
+                day, month, year = int(groups[0]), months[groups[1]], int(groups[2])
+            else:
+                month, day, year = months[groups[0]], int(groups[1]), int(groups[2])
+            id_year, id_month, id_day = (2000 + int(txn_match.group(1)),
+                                         int(txn_match.group(2)), int(txn_match.group(3)))
+            if (id_year, id_month, id_day) != (year, month, day):
+                add("moderate", "PhonePe transaction ID date disagrees with shown date")
+    return findings
+
+
+def _apply_replica_tells(observation: PaymentObservation) -> PaymentObservation:
+    """Promote deterministic replica tells to code-owned evidence."""
+    # "Replica tell:" is a code-owned prefix. Strip any model-mimicked
+    # evidence using it so only deterministic findings below can carry it;
+    # otherwise a model claim could bypass the BHIM/blank-label exemptions.
+    observation.tampering_evidence = [
+        item for item in observation.tampering_evidence
+        if not item.description.startswith(REPLICA_TELL_PREFIX)
+    ]
+    findings = _replica_tell_findings(observation)
+    for strength, description in findings:
+        observation.tampering_evidence.append(
+            VisualEvidence(category="replica_app", strength=strength,
+                           description=description, location="receipt fields",
+                           observed_text=description)
+        )
+    if findings:
+        if observation.authenticity_assessment == "no_evidence_of_manipulation":
+            observation.authenticity_assessment = "uncertain"
+        observation.fake_probability = max(observation.fake_probability, 55)
+    return observation
+
+
+def _replica_tell_score(observation: PaymentObservation) -> tuple[int, int]:
+    tells = [i for i in observation.tampering_evidence
+             if i.description.startswith(REPLICA_TELL_PREFIX)]
+    return (sum(i.strength == "strong" for i in tells),
+            sum(i.strength == "moderate" for i in tells))
+
+
+_CANONICAL_APPS = (
+    ("phonepe", "PhonePe"),
+    ("googlepay", "Google Pay"),
+    ("gpay", "Google Pay"),
+    ("paytm", "Paytm"),
+    ("navi", "Navi"),
+    ("bhim", "BHIM"),
+    ("cred", "CRED"),
+    ("airtel", "Airtel Thanks"),
+    ("yono", "YONO SBI Pay"),
+    ("amazonpay", "Amazon Pay"),
+    ("whatsapp", "WhatsApp Pay"),
+    ("mobikwik", "MobiKwik"),
+    ("freecharge", "Freecharge"),
+)
+
+
+def _apply_app_identity_hints(observation: PaymentObservation) -> PaymentObservation:
+    """Canonicalize app identity and apply decisive label hints.
+
+    Baseline: Navi screens came back app 'null'/'unknown', the GPay success
+    screen 'null', and a PhonePe merchant screen was called Paytm because
+    the recipient handle was a Paytm QR handle. A provider transaction-ID
+    label is decisive branding; handle domains are not.
+    """
+    label = " ".join(
+        filter(
+            None,
+            [
+                observation.fields.transaction_label or "",
+                observation.fields.status_text or "",
+            ],
+        )
+    ).casefold()
+    hint: tuple[str, str] | None = None
+    if "phonepe transaction id" in label:
+        hint = ("phonepe", "PhonePe")
+    elif "navi transaction id" in label:
+        hint = ("navi", "Navi")
+    elif "google transaction id" in label:
+        hint = ("google_pay", "Google Pay")
+    elif "bharat's own payments app" in label or "bhim" in label:
+        hint = ("bhim", "BHIM")
+
+    identity = re.sub(
+        r"[^a-z0-9]+",
+        "",
+        f"{observation.app_key} {observation.app_name}".casefold(),
+    )
+    canonical: tuple[str, str] | None = None
+    for token, display_name in _CANONICAL_APPS:
+        if token in identity:
+            canonical = (
+                "google_pay" if token in {"googlepay", "gpay"} else token,
+                display_name,
+            )
+            break
+
+    chosen = hint or canonical
+    if chosen is not None:
+        observation.app_key, observation.app_name = chosen
+        if hint is not None:
+            observation.app_confidence = max(observation.app_confidence, 80)
+            # Claims that only exist because the model misidentified the app
+            # (e.g. "PhonePe Transaction ID shown on a Paytm receipt" on a
+            # PhonePe screen paying a Paytm merchant) are not evidence once
+            # the decisive label is applied.
+            hint_token = hint[1].casefold()
+            kept: list[VisualEvidence] = []
+            for evidence in observation.tampering_evidence:
+                text = evidence.description.casefold()
+                if hint_token in text and any(
+                    marker in text
+                    for marker in (
+                        "on a paytm",
+                        "paytm receipt",
+                        "paytm badge",
+                        "non-paytm",
+                        "paytm context",
+                        "provider naming",
+                    )
+                ):
+                    observation.benign_limitations.append(
+                        f"Benign cross-app merchant branding: {evidence.description}"
+                    )
+                else:
+                    kept.append(evidence)
+            observation.tampering_evidence = kept
+    elif identity in {"", "null", "unknown", "upi", "none"}:
+        observation.app_key = "unknown"
+        observation.app_name = "Unknown"
+    return observation
+
+
+def _payment_state_from_headline(headline: str | None) -> tuple[str, str]:
+    """Map a status headline to (payment_state, screenshot_kind)."""
+    text = (headline or "").casefold()
+    if any(marker in text for marker in ("fail", "declined", "rejected", "cancelled", "canceled")):
+        return "failed", "payment_failed"
+    if any(marker in text for marker in ("pending", "processing", "in progress")):
+        return "pending", "payment_pending"
+    if any(
+        marker in text
+        for marker in ("success", "paid", "sent", "received", "completed")
+    ):
+        return "success", "payment_success"
+    return "unknown", "receipt_or_history"
 
 
 def _replica_triage_to_observation(triage: ReplicaTriage) -> PaymentObservation:
@@ -872,31 +1491,45 @@ def _replica_triage_to_observation(triage: ReplicaTriage) -> PaymentObservation:
     has_material_signal = any(
         item.strength in {"moderate", "strong"} for item in evidence
     )
+    # Weak signals stack (v34): after benign-noise filtering, four or more
+    # surviving weak claims across at least three independent signal groups
+    # are no longer "no evidence" — they make the pass uncertain, which
+    # triggers the review pass instead of being capped into the SAFE band.
+    weak_count = sum(item.strength == "weak" for item in evidence)
+    weak_groups = sum(
+        bool(items)
+        for _, items, strength in signal_groups
+        if strength == "weak"
+    )
+    weak_stack = weak_count >= 4 and weak_groups >= 3
     assessment = (
         "clear_manipulation"
         if confirmed_replica
         else "uncertain"
-        if has_material_signal
+        if has_material_signal or weak_stack
         else "no_evidence_of_manipulation"
     )
     calibrated_probability = (
         max(70, triage.replica_probability)
         if confirmed_replica
         else triage.replica_probability
-        if has_material_signal
+        if has_material_signal or weak_stack
         else min(25, triage.replica_probability)
     )
-    headline = (triage.headline_text or "").casefold()
-    is_success = "success" in headline or "paid" in headline or "sent" in headline
+    payment_state, screenshot_kind = _payment_state_from_headline(
+        triage.headline_text
+    )
     return PaymentObservation(
         app_name=triage.app_name or "Unknown",
         app_key=(triage.app_key or "unknown").lower(),
         app_confidence=triage.app_confidence,
-        screenshot_kind="payment_success" if is_success else "receipt_or_history",
+        screenshot_kind=screenshot_kind,
         readability=triage.readability,
-        payment_state="success" if is_success else "unknown",
+        payment_state=payment_state,
         fields=ExtractedFields(
             amount=triage.amount,
+            amount_in_words=triage.amount_in_words,
+            secondary_amount=triage.secondary_amount,
             transaction_id=triage.transaction_id,
             upi_id=triage.upi_id,
             recipient_name=triage.recipient_name,
@@ -905,6 +1538,7 @@ def _replica_triage_to_observation(triage: ReplicaTriage) -> PaymentObservation:
             timestamp=triage.timestamp,
             status_text=triage.headline_text,
             transaction_label=triage.transaction_label,
+            visible_text=triage.visible_text,
         ),
         tampering_evidence=evidence,
         impossible_inconsistencies=[],
@@ -963,6 +1597,9 @@ def _normalize_pass_result(
             raw_model_score=value.fake_probability,
         )
     value.observation = _remove_benign_presentation_false_signals(value.observation)
+    value.observation = _apply_app_identity_hints(value.observation)
+    value.observation = _apply_amount_cross_checks(value.observation)
+    value.observation = _apply_replica_tells(value.observation)
     value.role = role
     return value
 
@@ -1576,6 +2213,12 @@ def calibrate_observations(observations: list[PaymentObservation]) -> dict:
             "moderate": moderate_count,
             "weak": sum(item.strength == "weak" for item in evidence),
             "replica_app_moderate": replica_moderate_count,
+            "amount_cross_check_mismatches": sum(
+                item.description.startswith(CROSS_CHECK_PREFIX) for item in evidence
+            ),
+            "replica_tells": sum(
+                item.description.startswith(REPLICA_TELL_PREFIX) for item in evidence
+            ),
             "impossible_inconsistencies": len(impossible),
             "review_count": len(observations),
             "clean_votes": clean_votes,
@@ -1608,19 +2251,26 @@ def _forensic_logic_score(
     impossible = max(0, int(summary.get("impossible_inconsistencies", 0)))
     replica_moderate = max(0, int(summary.get("replica_app_moderate", 0)))
 
-    score = 6.0
-    score += min(10.0, weak * 2.5)
-    score += min(42.0, moderate * 14.0)
-    score += min(56.0, strong * 28.0)
-    score += min(40.0, impossible * 20.0)
+    # Recalibrated v34: benign weak noise is filtered before this point, so
+    # surviving weak signals stack at full weight instead of saturating at
+    # the old 10-point cap that kept genuine and fake scores identical.
+    score = 4.0
+    score += min(30.0, weak * 6.0)
+    score += min(48.0, moderate * 16.0)
+    score += min(60.0, strong * 30.0)
+    score += min(44.0, impossible * 22.0)
     score += min(12.0, replica_moderate * 4.0)
 
-    if local_forensics.attention_overlay_candidate:
+    # A genuine failed-payment screen (BHIM's solid red header) is not an
+    # annotation overlay. Local forensics already exempts solid header
+    # bands; this state check is the second line of defence.
+    failed_state = result.get("payment_state") == "failed"
+    if local_forensics.attention_overlay_candidate and not failed_state:
         score += min(
             14.0,
             4.0 + local_forensics.attention_overlay_area_ratio * 220.0,
         )
-    if local_forensics.red_overlay_candidate:
+    if local_forensics.red_overlay_candidate and not failed_state:
         score += min(
             20.0,
             7.0 + local_forensics.red_overlay_area_ratio * 260.0,
@@ -1647,7 +2297,7 @@ def _forensic_logic_score(
     )
     if annotation_term:
         score = max(score, 82.0)
-    elif local_forensics.force_review:
+    elif local_forensics.force_review and not failed_state:
         score = max(score, 46.0)
 
     clean_votes = max(0, int(summary.get("clean_votes", 0)))
@@ -1689,6 +2339,41 @@ def _apply_weighted_ensemble(
         combined_score = max(SAFE_MAX_SCORE + 1, combined_score)
     if len(model_scores) > 1 and max(model_scores) - min(model_scores) >= 30:
         combined_score = max(SAFE_MAX_SCORE + 1, combined_score)
+
+    # Deterministic amount cross-check floor (v34). One pass reporting a
+    # figures-vs-words or headline-vs-repeated amount disagreement is
+    # strong but could be a transcription error, so it floors at high
+    # SUSPICIOUS and triggers the review pass; two independent passes
+    # agreeing on the disagreement floor at SCAM.
+    cross_check_passes = sum(
+        any(
+            item.description.startswith(CROSS_CHECK_PREFIX)
+            for item in observation.tampering_evidence
+        )
+        for observation in observations
+    )
+    if cross_check_passes >= 2:
+        combined_score = max(combined_score, 78)
+    elif cross_check_passes == 1:
+        combined_score = max(combined_score, 62)
+
+    # Deterministic replica-tell floor (v35): placeholder/sequence values
+    # transcribed from the pixels cannot occur on a genuine receipt, so
+    # two strong tells (or strong+moderates, or two passes agreeing)
+    # floor at SCAM; one strong or two moderate tells floor at SUSPICIOUS
+    # and the uncertain assessment triggers the review pass.
+    tell_scores = [_replica_tell_score(obs) for obs in observations]
+    best_strong, best_moderate = max(tell_scores, key=lambda t: (t[0], t[1]))
+    tell_passes = sum(1 for strong, moderate in tell_scores if strong or moderate >= 2)
+    if (
+        best_strong >= 2
+        or (best_strong >= 1 and best_moderate >= 2)
+        or best_moderate >= 4
+        or (tell_passes >= 2 and best_strong >= 1)
+    ):
+        combined_score = max(combined_score, 78)
+    elif best_strong >= 1 or best_moderate >= 2 or tell_passes >= 2:
+        combined_score = max(combined_score, 62)
 
     if combined_score >= SCAM_MIN_SCORE:
         verdict = "SCAM"
@@ -1926,6 +2611,16 @@ def _apply_local_overlay_floor(
         local_forensics.needs_overlay_floor or model_annotation_term is not None
     )
     if not has_confirmed_overlay or result.get("verdict") == "SCAM":
+        return
+    # BHIM-style failed-payment screens have a solid red header by design.
+    # Without an explicit annotation term or magenta text geometry, that
+    # header alone must not floor a genuine failed screenshot to SUSPICIOUS.
+    if (
+        result.get("payment_state") == "failed"
+        and local_forensics.annotation_overlay_term is None
+        and model_annotation_term is None
+        and not local_forensics.magenta_text_overlay_candidate
+    ):
         return
 
     annotation_term = (
