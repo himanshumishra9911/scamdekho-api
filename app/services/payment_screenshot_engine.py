@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - dependency is present in production
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-ANALYSIS_VERSION = "payment-vision-v36"
+ANALYSIS_VERSION = "payment-vision-v37"
 # GPT-5 mini is the highest-quality direct-vision model that still fits the
 # product's measured ~$0.0014/check operating envelope.  Confirmed local
 # signatures and cache hits continue to bypass the model entirely.
@@ -2565,6 +2565,17 @@ def _sync_score_metadata(
     safety = 100 - risk
     result["risk_percentage"] = risk
     result["safety_percentage"] = safety
+    # v37 unified contract: ONE primary score everywhere, high = safe.
+    # Frontend must display safety_score as-is (no inversion).
+    # Bands: SAFE >= 66, SUSPICIOUS 26-65, SCAM <= 25.
+    # risk_percentage kept only for backward compat / analytics.
+    result["safety_score"] = safety
+    result["score_direction"] = "high_is_safe"
+    result["score_bands"] = {
+        "SAFE": "66-100",
+        "SUSPICIOUS": "26-65",
+        "SCAM": "0-25",
+    }
     summary = result.get("evidence_summary") or {}
     annotation_term = (
         local_forensics.annotation_overlay_term if local_forensics else None
@@ -2592,7 +2603,7 @@ def _sync_score_metadata(
         "method": (
             "known_fake_signature"
             if known_fake_match
-            else "evidence_tier_v36"
+            else "evidence_tier_v37"
         ),
         "is_calibrated_probability": False,
         "interpretation": (
