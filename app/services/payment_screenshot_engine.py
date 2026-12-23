@@ -281,13 +281,13 @@ Populate every schema field. Put possible scam context in content_risk_signals, 
 ANALYST_PROMPT = """Inspect the whole screenshot carefully.
 
 1. Identify the paying app only when supported by visible UI branding; otherwise use Unknown. Never infer the paying app from a recipient UPI handle or bank name.
-2. Transcribe the success heading, transaction-ID label/value, and other visible fields exactly; do not silently correct spelling. Include amount_in_words and secondary_amount exactly as shown, even when they disagree with the headline amount; a figures-vs-words or headline-vs-repeated-amount disagreement is an impossible inconsistency.
+2. Transcribe the success heading, transaction-ID label/value, and other visible fields exactly; do not silently correct spelling. Include amount_in_words exactly as shown. Include secondary_amount only when the same payment amount is repeated for this transaction (debited/credited/paid/received/from/to rows), even when it disagrees with the headline; never use a differently-labelled amount such as loan amount, outstanding/balance, credit limit, total dues or EMI schedule as secondary_amount, because those legitimately differ from the amount paid.
 3. Separate payment state from screenshot authenticity.
 4. Look for localized editing artifacts, impossible internal contradictions, and combinations of replica-app signals. A clean fake-app render may have no paste boundary.
 5. List benign limitations so they are not reused as fraud evidence.
 6. Estimate fake_probability for screenshot fabrication/editing only.
 
-Transcribe visible_text as every visible receipt line exactly, spelling included. Placeholder values (PhonePe User, yourname@, 9876543210, 1234567890 sequences, XXXX 1234), amount-in-words on PhonePe/BHIM/Navi/Google Pay, non-existent layouts (purple PhonePe header with DONE button, Paytm "100% SECURE PAYMENTS" footer), blank Banking Name, and ungrouped large amounts (₹ 100000) are replica/generator tells; report combinations as replica_app evidence.
+Transcribe visible_text as every visible receipt line exactly, spelling included. Placeholder values (PhonePe User, yourname@, 9876543210, 1234567890 sequences, XXXX 1234), amount-in-words on PhonePe/BHIM/Navi/Google Pay, non-existent layouts (purple PhonePe header with DONE button, Paytm "100% SECURE PAYMENTS" footer), a Banking Name/recipient label with no value before the next field label (a label above its value, as on BHIM receipts, is not blank), and ungrouped large amounts (₹ 100000) are replica/generator tells; report combinations as replica_app evidence.
 
 Use clear_manipulation only when at least one strong, specific item exists in tampering_evidence or an impossible contradiction is directly visible."""
 
@@ -296,7 +296,7 @@ REPLICA_TRIAGE_PROMPT = """Judge the authenticity of this submitted payment scre
 
 Identify the paying app only from visible UI branding. Transcribe the heading, transaction label/ID, amount, UPI ID, names, bank, and time exactly; use null when unreadable. Never infer the app from a UPI-handle domain or bank. App identity cues: a "PhonePe Transaction ID" label means PhonePe even when the recipient is a Paytm merchant handle; a "Navi transaction ID" label, green header with HELP, or People/Split payment controls mean Navi; a minimal screen with a blue tick, "Paid to", "Powered by UPI" and a Google Pay wordmark means Google Pay; "BHIM - Bharat's Own Payments App" means BHIM. A red BHIM header reading "Payment Failed" is a genuine failed-payment state, not an overlay.
 
-Transcribe amount_in_words exactly when the amount is also written in words (for example "Rupees Five Hundred Only"), and secondary_amount when the same payment amount is repeated in figures elsewhere (debited/credited/from/to rows). Never reconcile or correct these values to match the headline amount; if they disagree with it, also report the disagreement in transaction_format_anomalies with both values. Compare the headline amount's glyphs, font weight, baseline, spacing, anti-aliasing and background against neighbouring text: a pasted/edited amount often differs in one of these.
+Transcribe amount_in_words exactly when the amount is also written in words (for example "Rupees Five Hundred Only"), and secondary_amount only when the same payment amount is repeated in figures for this transaction (debited/credited/paid/received/from/to rows); never use a differently-labelled amount such as loan amount, outstanding/balance, credit limit, total dues or EMI schedule, which legitimately differs from the amount paid. Never reconcile or correct these values to match the headline amount; if they disagree with it, also report the disagreement in transaction_format_anomalies with both values. Compare the headline amount's glyphs, font weight, baseline, spacing, anti-aliasing and background against neighbouring text: a pasted/edited amount often differs in one of these.
 
 Look for independent visible signals across: (1) system wording, (2) app/provider identity, (3) transaction-label/ID coherence, and (4) component, icon, bank, or pixel style. Fake-app screens can be pixel-clean. A single typo, unfamiliar layout, crop, compression, missing field, short/alphanumeric ID, cross-app handle, ad, reward panel, theme, language, OS, or app-version difference is not manipulation. Use likely_replica only for clear editing or at least two mutually supporting signal families with no plausible benign explanation.
 
@@ -304,7 +304,7 @@ A third-party fake/generator label establishes a fabricated presented image. A s
 
 Set replica_probability continuously: 0-34 likely_genuine, 35-69 uncertain, 70-100 likely_replica. Do not default to round template values such as 25/50/75/99; vary it with evidence quantity, independence, visibility, and strength. An overlapping warning annotation is normally 45-69.
 
-Transcribe visible_text as every visible receipt line exactly, spelling included, joined with " | " (max ~1200 chars); never correct spelling such as "sucessfully". Replica/generator tells to report in the matching signal lists: placeholder values (PhonePe User, yourname@, username@, 9876543210, 1234567890 digit sequences, XXXX 1234, John Doe, dummy/example/test handles); amount in words on PhonePe/BHIM/Navi/Google Pay screens (those apps do not print "Rupees ... Only" - Paytm does); a purple PhonePe header with a DONE button or "Your payment has been processed successfully" (not a real PhonePe layout - real PhonePe success is a dark or green-header transaction page); Paytm receipts claiming "100% SECURE PAYMENTS" or a "PAYMENT RECEIPT" heading with no Powered-by-UPI/bank footer; Google Pay timestamps in 24-hour form without a year; blank Banking Name or missing recipient name on a success screen; large amounts printed without Indian comma grouping (₹ 100000). One tell alone is a signal, not proof; combinations are replica evidence.
+Transcribe visible_text as every visible receipt line exactly, spelling included, joined with " | " (max ~1200 chars); never correct spelling such as "sucessfully". Replica/generator tells to report in the matching signal lists: placeholder values (PhonePe User, yourname@, username@, 9876543210, 1234567890 digit sequences, XXXX 1234, John Doe, dummy/example/test handles); amount in words on PhonePe/BHIM/Navi/Google Pay screens (those apps do not print "Rupees ... Only" - Paytm does); a purple PhonePe header with a DONE button or "Your payment has been processed successfully" (not a real PhonePe layout - real PhonePe success is a dark or green-header transaction page); Paytm receipts claiming "100% SECURE PAYMENTS" or a "PAYMENT RECEIPT" heading with no Powered-by-UPI/bank footer; Google Pay timestamps in 24-hour form without a year; a Banking Name/recipient label with no value before the next field label (BHIM prints the recipient under a "Banking Name" label - that is not blank; blank remarks/note fields are normal) or missing recipient name on a success screen; large amounts printed without Indian comma grouping (₹ 100000). One tell alone is a signal, not proof; combinations are replica evidence.
 
 Keep every evidence/limitation/reason list to at most two short items and each item under 16 words. Populate every schema field."""
 
@@ -1008,6 +1008,50 @@ def _amounts_disagree(left: float, right: float) -> bool:
 CROSS_CHECK_PREFIX = "Amount cross-check mismatch"
 
 
+
+# Amounts printed under these labels describe something other than this
+# payment (loan principal, balance, limit, dues), so they legitimately
+# differ from the headline paid amount and must never be cross-checked
+# against it. Staging v35 flagged a genuine Navi loan receipt: headline
+# dues clearance ₹3,500 vs "Loan amount ₹10,000" read as secondary_amount.
+_NON_PAYMENT_AMOUNT_LABELS = (
+    "loan amount", "loan balance", "outstanding", "available balance",
+    "account balance", "wallet balance", "bank balance", "balance",
+    "credit limit", "loan limit", "available limit", "total dues",
+    "amount due", "due amount", "principal", "emi amount", "emi schedule",
+    "total loan", "sanctioned amount", "disbursed amount",
+)
+
+
+def _visible_segments(visible_text: str | None) -> list[str]:
+    if not visible_text:
+        return []
+    return [seg.strip() for seg in re.split(r"[|\n]", visible_text) if seg.strip()]
+
+
+def _secondary_is_non_payment_amount(observation: PaymentObservation) -> bool:
+    """True when secondary_amount is labelled as a non-payment amount."""
+    raw = (observation.fields.secondary_amount or "").casefold()
+    if any(label in raw for label in _NON_PAYMENT_AMOUNT_LABELS):
+        return True
+    secondary = _parse_amount_figures(observation.fields.secondary_amount)
+    if secondary is None:
+        return False
+    segments = _visible_segments(observation.fields.visible_text)
+    for index, segment in enumerate(segments):
+        seg_value = _parse_amount_figures(segment)
+        if seg_value is None or _amounts_disagree(seg_value, secondary):
+            continue
+        # Label may be in the same segment ("Loan amount ₹10,000") or the
+        # preceding segment ("Loan amount | ₹10,000", Navi layout).
+        context = segment.casefold()
+        if index > 0:
+            context = segments[index - 1].casefold() + " " + context
+        if any(label in context for label in _NON_PAYMENT_AMOUNT_LABELS):
+            return True
+    return False
+
+
 def _amount_cross_check_findings(observation: PaymentObservation) -> list[str]:
     """Return human-readable amount disagreements inside one observation."""
     findings: list[str] = []
@@ -1022,7 +1066,11 @@ def _amount_cross_check_findings(observation: PaymentObservation) -> list[str]:
             f'"{observation.fields.amount_in_words}"'
         )
     secondary = _parse_amount_figures(observation.fields.secondary_amount)
-    if secondary is not None and _amounts_disagree(headline, secondary):
+    if (
+        secondary is not None
+        and not _secondary_is_non_payment_amount(observation)
+        and _amounts_disagree(headline, secondary)
+    ):
         findings.append(
             f"{CROSS_CHECK_PREFIX}: headline amount "
             f"{observation.fields.amount} disagrees with repeated amount "
@@ -1081,7 +1129,6 @@ _PLACEHOLDER_PATTERNS = (
     (r"\bjohn doe\b|\bjane doe\b|\btest user\b|\bdummy\b|\bexample@|\bsample (?:name|user)\b", "sample/dummy placeholder"),
     (r"\b9876543210\b", "sequential placeholder digits"),
     (r"x{2,}[\s-]*1234\b", "masked account ending in placeholder 1234"),
-    (r"\b(?:merchant|recipient|sender|banking) name\s*[:|]?\s*(?:\||$)", "field label with blank value"),
 )
 _SPELLING_TELLS = (
     "sucessfully", "succesfully", "successfull ", "payement", "recieved",
@@ -1090,6 +1137,58 @@ _SPELLING_TELLS = (
 )
 # Apps that never print the amount in words on a success screen (Paytm does).
 _NO_WORDS_APPS = {"phonepe", "bhim", "navi", "google_pay"}
+
+
+
+# Field labels that can legitimately follow a name label in visible_text.
+# A name label is only "blank" when the next segment is another label (or
+# nothing follows); when the next segment is a value, the label sits above
+# its value - genuine BHIM receipts print "Banking Name | ZEPTONOW", which
+# the v35 pipe regex misread as blank on all 6 genuine BHIM screenshots.
+_KNOWN_FIELD_LABELS = {
+    "transfer details", "transaction id", "upi transaction id",
+    "navi transaction id", "phonepe transaction id", "date & time",
+    "date and time", "to upi id", "from upi id", "remarks", "remark",
+    "note", "debited account", "debited from", "credited to",
+    "credited account", "paid to", "received from", "payment mode",
+    "loan details", "loan amount", "annual interest", "banking name",
+    "bank name", "recipient name", "merchant name", "sender name",
+    "more details", "view history", "share receipt", "share screenshot",
+    "home", "retry", "help", "process details", "hide details",
+    "powered by", "status", "amount", "reference id", "reference number",
+    "utr", "utr number", "transaction details", "payment details",
+    "manage loan", "split this expense", "upi help", "done",
+}
+_CRITICAL_NAME_LABEL = re.compile(
+    r"^(merchant|recipient|sender|banking|bank) name\s*[:\-]?\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _has_blank_critical_name_label(observation: PaymentObservation) -> bool:
+    """True for a Banking/recipient name label with no value (replica tell).
+
+    Exempts BHIM entirely (its "Banking Name" label heads the recipient
+    value, and blank remarks-style fields are normal there) and any label
+    whose value appears inline or in the following segment.
+    """
+    if (observation.app_key or "").casefold() == "bhim":
+        return False
+    segments = _visible_segments(observation.fields.visible_text)
+    for index, segment in enumerate(segments):
+        match = _CRITICAL_NAME_LABEL.match(segment)
+        if not match:
+            continue
+        if match.group(2).strip():
+            continue  # inline value present
+        following = segments[index + 1] if index + 1 < len(segments) else None
+        if following is None:
+            return True
+        normalised = following.strip().rstrip(":").casefold()
+        if normalised in _KNOWN_FIELD_LABELS or _CRITICAL_NAME_LABEL.match(following):
+            return True
+        # Next segment is the value printed under the label: not blank.
+    return False
 
 
 def _replica_tell_findings(observation: PaymentObservation) -> list[tuple[str, str]]:
@@ -1114,6 +1213,8 @@ def _replica_tell_findings(observation: PaymentObservation) -> list[tuple[str, s
     for pattern, what in _PLACEHOLDER_PATTERNS:
         if re.search(pattern, text):
             add("strong", what)
+    if _has_blank_critical_name_label(observation):
+        add("strong", "field label with blank value")
     # Digit sequences inside a transaction ID (generator filler tail).
     txn_digits = re.sub(r"\D", "", f.transaction_id or "")
     if txn_digits.endswith(("1234567890", "9876543210", "0123456789")):
@@ -1146,8 +1247,12 @@ def _replica_tell_findings(observation: PaymentObservation) -> list[tuple[str, s
     # bank name (blank or the literal label), no UPI ID. Genuine received/
     # BHIM screens keep at least one of these, so all three must be absent.
     bank = (f.bank_name or "").strip().casefold()
+    loan_context = bool(
+        re.search(r"loan account|dues clearance|loan amount|\bemi\b", text)
+    )
     if (
-        observation.payment_state == "success"
+        not loan_context
+        and observation.payment_state == "success"
         and not (f.recipient_name or "").strip()
         and bank in {"", "banking name", "bank name", "null", "none"}
         and not (f.upi_id or "").strip()
