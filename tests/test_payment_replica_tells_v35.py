@@ -8,7 +8,8 @@ deterministically checkable from transcribed fields/visible_text.
 from app.services.payment_local_forensics import LocalForensicsResult
 from app.services.payment_screenshot_engine import (
     ExtractedFields, ModelPassResult, PaymentObservation,
-    _apply_replica_tells, _apply_weighted_ensemble, _replica_tell_findings,
+    _amount_cross_check_findings, _apply_replica_tells,
+    _apply_weighted_ensemble, _replica_tell_findings,
     calibrate_observations,
 )
 
@@ -115,3 +116,59 @@ def test_apply_is_idempotent():
     n = len(o.tampering_evidence)
     _apply_replica_tells(o)
     assert len(o.tampering_evidence) == n
+
+
+def test_bhim_banking_name_label_above_value_is_not_blank():
+    # Genuine BHIM layout: label segment, then recipient value segment.
+    # v35 staging floored all 6 genuine BHIM receipts to SUSPICIOUS.
+    for visible in (
+        "BHIM - Bharat's Own Payments App | Paid | ₹180.00 | Banking Name | "
+        "ZEPTONOW | Transaction ID | 213447569926 | Remarks | NO REMARK",
+        "Payment Failed | ₹10.00 | Banking Name | Shikhar Tripathi | "
+        "Transaction ID | 221210094532",
+    ):
+        o = obs(app_name="BHIM", app_key="bhim", fields={
+            "amount": "₹180.00", "recipient_name": "ZEPTONOW",
+            "bank_name": "State Bank Of India", "visible_text": visible})
+        assert strengths(o) == []
+
+
+def test_blank_banking_name_before_next_label_still_fires():
+    # Real replica fake ₹12,000: label, then next field label, no value.
+    o = obs(app_name="Unknown", app_key="unknown", fields={
+        "amount": "₹12,000", "recipient_name": None, "bank_name": None,
+        "upi_id": None,
+        "visible_text": "Transaction Successful | Paid to | Banking Name : | "
+                        "Transfer Details | Transaction ID | T2510072029100316511672"})
+    found = _replica_tell_findings(o)
+    assert ("strong", "Replica tell: field label with blank value") in found
+    assert "moderate" in strengths(o)  # missing critical fields too
+
+
+def test_blank_remarks_and_inline_name_value_stay_silent():
+    o = obs(fields={
+        "visible_text": "Payment Successful | Banking Name: Real Person | "
+                        "Remarks | | Transaction ID | 620688248847"})
+    assert strengths(o) == []
+
+
+def test_navi_loan_amount_is_not_secondary_cross_check():
+    # Genuine Navi loan receipt: dues paid ₹3,500, loan amount ₹10,000.
+    o = obs(app_name="Navi", app_key="navi", fields={
+        "amount": "₹3,500", "secondary_amount": "₹10,000",
+        "recipient_name": None, "bank_name": None, "upi_id": None,
+        "visible_text": "Payment successful | ₹3,500 | Dues clearance of | "
+                        "Navi cash loan | Loan account no. : 010015379977 | "
+                        "Loan details | Loan amount | ₹10,000 | "
+                        "Annual interest | 27.02%"})
+    assert _amount_cross_check_findings(o) == []
+    assert strengths(o) == []  # loan receipt: no blank-recipient tell
+
+
+def test_debited_secondary_mismatch_still_fires():
+    # Edited PhonePe fake: headline ₹8,400 vs debited ₹84 must still catch.
+    o = obs(fields={
+        "amount": "₹8,400", "secondary_amount": "₹84",
+        "visible_text": "Payment Successful | ₹8,400 | Debited from | "
+                        "State Bank Of India | ₹84"})
+    assert _amount_cross_check_findings(o)
