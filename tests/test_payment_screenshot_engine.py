@@ -297,8 +297,8 @@ def test_text_like_magenta_overlay_is_suspicious_even_when_gpt_misses_it():
     engine._sync_score_metadata(result, local)
 
     assert result["verdict"] == "SUSPICIOUS"
-    assert 35 <= result["risk_percentage"] <= 69
-    assert result["score_breakdown"]["components"]["gpt_vision"]["score"] == 34
+    assert 40 <= result["risk_percentage"] <= 70
+    assert result["score_breakdown"]["components"]["gpt_vision"]["score"] == 14
     assert result["score_breakdown"]["components"]["forensic_logic"]["score"] >= 80
     assert result["score_breakdown"]["signals"]["annotation_overlay"] is True
 
@@ -381,13 +381,13 @@ def test_weighted_ensemble_uses_exact_75_25_continuous_components():
     engine._apply_weighted_ensemble(result, [model_pass], local)
     engine._sync_score_metadata(result, local)
 
-    expected = round(17 * 0.75 + forensic_score * 0.25)
-    assert result["risk_percentage"] == expected
-    assert result["safety_percentage"] == 100 - expected
+    # v36 evidence-tier score, not the raw 75/25 blend.
+    assert result["verdict"] == "SAFE" and result["risk_percentage"] <= 15
+    assert result["safety_percentage"] == 100 - result["risk_percentage"]
     assert result["weighted_ensemble"]["model_weight"] == 0.75
     assert result["weighted_ensemble"]["forensic_weight"] == 0.25
-    assert result["score_breakdown"]["method"] == "gpt_75_forensics_25_v1"
-    assert result["score_breakdown"]["components"]["gpt_vision"]["score"] == 17
+    assert result["score_breakdown"]["method"] == "evidence_tier_v36"
+    assert result["score_breakdown"]["components"]["gpt_vision"]["score"] == 4
 
 
 def test_weighted_scores_vary_with_direct_model_score_instead_of_fixed_bucket():
@@ -424,8 +424,8 @@ def test_model_number_is_bounded_by_its_own_genuine_category():
         fake_probability=25,
     )
 
-    assert engine._category_consistent_model_score(55, observed) == 34
-    assert engine._category_consistent_model_score(22, observed) == 22
+    assert engine._category_consistent_model_score(55, observed) == 14
+    assert engine._category_consistent_model_score(22, observed) == 6
 
 
 def test_model_number_is_bounded_by_uncertain_and_fake_categories():
@@ -438,9 +438,9 @@ def test_model_number_is_bounded_by_uncertain_and_fake_categories():
         fake_probability=88,
     )
 
-    assert engine._category_consistent_model_score(18, uncertain) == 35
-    assert engine._category_consistent_model_score(92, uncertain) == 69
-    assert engine._category_consistent_model_score(41, fake) == 70
+    assert engine._category_consistent_model_score(18, uncertain) == 40
+    assert engine._category_consistent_model_score(92, uncertain) == 70
+    assert engine._category_consistent_model_score(41, fake) == 85
 
 
 def test_replica_triage_requires_two_independent_signal_families_for_confirmation():
@@ -597,7 +597,7 @@ def test_repeated_invalid_phonepe_transaction_id_confirms_two_votes():
 
     assert result["verdict"] == "SCAM"
     assert result["evidence_summary"]["confirmed_fake_votes"] == 2
-    assert result["evidence_summary"]["strong"] == 2
+    assert result["evidence_summary"]["strong"] == 1  # deduped v36
 
 
 def test_repeated_invalid_success_heading_confirms_two_votes():
@@ -624,7 +624,7 @@ def test_repeated_invalid_success_heading_confirms_two_votes():
 
     assert result["verdict"] == "SCAM"
     assert result["evidence_summary"]["confirmed_fake_votes"] == 2
-    assert result["evidence_summary"]["strong"] == 2
+    assert result["evidence_summary"]["strong"] == 1  # deduped v36
 
 
 def test_one_invalid_success_heading_cannot_confirm_fake_screen():

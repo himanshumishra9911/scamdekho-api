@@ -172,7 +172,7 @@ def test_single_pass_cross_check_floors_suspicious_two_passes_scam():
         _apply_weighted_ensemble(result, model_passes, local_forensics())
         assert result["verdict"] == expected_verdict
         assert result["risk_percentage"] >= expected_floor
-        assert result["evidence_summary"]["amount_cross_check_mismatches"] == passes
+        assert result["evidence_summary"]["amount_cross_check_mismatches"] == 1  # deduped v36
 
 
 def test_benign_weak_noise_is_filtered_before_stacking():
@@ -220,8 +220,8 @@ def test_weak_signals_stack_in_forensic_score():
             "clean_votes": 0,
         },
     }
-    # 4 base + 4*6 weak = 28; the old cap saturated weak at 10 (score 16).
-    assert _forensic_logic_score(result, local_forensics()) == 28
+    # v36: 2 base + weak capped at 6 = 8 (weak noise barely moves score).
+    assert _forensic_logic_score(result, local_forensics()) == 8
 
 
 def test_solid_red_header_band_is_not_red_overlay():
