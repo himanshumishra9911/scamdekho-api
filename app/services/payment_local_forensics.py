@@ -155,6 +155,37 @@ def _perceptual_hashes(rgb: np.ndarray) -> tuple[str, str]:
     return phash, dhash
 
 
+def _is_solid_header_band(
+    x: int,
+    y: int,
+    component_width: int,
+    component_height: int,
+    area: int,
+    width: int,
+    height: int,
+) -> bool:
+    """True for a solid full-width band touching the top of the screen.
+
+    BHIM's genuine "Payment Failed" screen is a solid dark-red header
+    spanning the full width and roughly the top 30% of the screen
+    (measured on the 23 Dec 2026 baseline: width fraction 1.0, height
+    fraction 0.30, fill 0.59). A third-party warning annotation is ink
+    over the receipt, not a solid header band, so this geometry exempts
+    the header while leaving annotation detection intact.
+    """
+    if component_width <= 0 or component_height <= 0:
+        return False
+    fill_ratio = area / float(component_width * component_height)
+    return all(
+        (
+            y <= round(height * 0.02),
+            component_width >= width * 0.85,
+            height * 0.08 <= component_height <= height * 0.45,
+            fill_ratio >= 0.45,
+        )
+    )
+
+
 def _large_red_overlay(rgb: np.ndarray) -> tuple[bool, float]:
     """Find unusually large red ink over the area where a receipt normally sits.
 
@@ -178,6 +209,14 @@ def _large_red_overlay(rgb: np.ndarray) -> tuple[bool, float]:
     component = stats[1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))]
     x, y, component_width, component_height, area = (int(value) for value in component)
     area_ratio = area / float(width * height)
+    if _is_solid_header_band(
+        x, y, component_width, component_height, area, width, height
+    ):
+        # Genuine failed-payment header (e.g. BHIM), not annotation ink.
+        # The attention-overlay check still runs so OCR can catch an
+        # explicit warning term; only the red-overlay verdict floor and
+        # forced review are exempted.
+        return False, round(area_ratio, 4)
     is_candidate = all(
         (
             float(red_mask.mean() / 255.0) >= 0.015,
