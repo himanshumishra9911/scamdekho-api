@@ -172,3 +172,27 @@ def test_debited_secondary_mismatch_still_fires():
         "visible_text": "Payment Successful | ₹8,400 | Debited from | "
                         "State Bank Of India | ₹84"})
     assert _amount_cross_check_findings(o)
+
+
+def test_model_mimicked_replica_tell_is_stripped():
+    # "Replica tell:" is code-owned; a model claim using the prefix must not
+    # bypass deterministic exemptions (e.g. BHIM Banking Name layout).
+    from app.services.payment_screenshot_engine import VisualEvidence
+    o = obs(app_name="BHIM", app_key="bhim", fields={
+        "amount": "₹180.00", "recipient_name": "ZEPTONOW",
+        "bank_name": "State Bank Of India",
+        "visible_text": "Paid | Banking Name | ZEPTONOW | Transaction ID | 213447569926"})
+    o.tampering_evidence.append(VisualEvidence(
+        category="replica_app", strength="strong",
+        description="Replica tell: field label with blank value",
+        location="receipt fields",
+        observed_text="Replica tell: field label with blank value"))
+    _apply_replica_tells(o)
+    assert o.tampering_evidence == []
+
+
+def test_analysis_version_bumped_for_cache_invalidation():
+    # Scan cache key includes ANALYSIS_VERSION; the BHIM fix must not serve
+    # pre-fix v35 cached results (72h TTL, shared Mongo).
+    from app.services import payment_screenshot_engine as engine
+    assert engine.ANALYSIS_VERSION == "payment-vision-v35.1"
