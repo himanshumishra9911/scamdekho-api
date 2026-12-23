@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - dependency is present in production
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-ANALYSIS_VERSION = "payment-vision-v35"
+ANALYSIS_VERSION = "payment-vision-v35.1"
 # GPT-5 mini is the highest-quality direct-vision model that still fits the
 # product's measured ~$0.0014/check operating envelope.  Confirmed local
 # signatures and cache hits continue to bypass the model entirely.
@@ -1286,9 +1286,13 @@ def _replica_tell_findings(observation: PaymentObservation) -> list[tuple[str, s
 
 def _apply_replica_tells(observation: PaymentObservation) -> PaymentObservation:
     """Promote deterministic replica tells to code-owned evidence."""
-    if any(item.description.startswith(REPLICA_TELL_PREFIX)
-           for item in observation.tampering_evidence):
-        return observation
+    # "Replica tell:" is a code-owned prefix. Strip any model-mimicked
+    # evidence using it so only deterministic findings below can carry it;
+    # otherwise a model claim could bypass the BHIM/blank-label exemptions.
+    observation.tampering_evidence = [
+        item for item in observation.tampering_evidence
+        if not item.description.startswith(REPLICA_TELL_PREFIX)
+    ]
     findings = _replica_tell_findings(observation)
     for strength, description in findings:
         observation.tampering_evidence.append(
